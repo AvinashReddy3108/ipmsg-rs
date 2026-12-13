@@ -421,7 +421,12 @@ impl Chat {
                 self.rt.spawn(async move { net::announce(&net).await });
             }
             TrayHint => self.desktop.notify_tray_hint(&self.rt),
-            Quit => cx.quit(),
+            // 托盘菜单「退出」不经过窗口关闭事件，直接把进程带走；这里补记一次尺寸，
+            // 否则用户手动拉过窗口再从托盘退出，下次启动还是旧尺寸。
+            Quit => {
+                Self::remember_window(&self.net.st, w);
+                cx.quit()
+            }
             Shot => crate::shot::start(cx.weak_entity(), self.key.clone(), self.rt.clone(), w, cx),
             Absence(key, text) => {
                 if key == self.key {

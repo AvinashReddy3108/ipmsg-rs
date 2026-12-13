@@ -211,6 +211,9 @@ pub struct WaylandWindowState {
     active: bool,
     hovered: bool,
     in_progress_configure: Option<InProgressConfigure>,
+    // 首帧之前把 min=max 钉在请求尺寸上（见 WaylandWindow::new），拿到第一个
+    // configure 后要立刻放开，否则窗口就再也拉不动了。
+    size_pinned: bool,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
@@ -277,6 +280,7 @@ impl WaylandWindowState {
             fullscreen_output: None,
             hyprland_maximize: std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").map(|_| false),
             in_progress_configure: None,
+            size_pinned: false,
             resize_throttle: false,
             client,
             appearance,
@@ -375,6 +379,8 @@ impl WaylandWindow {
             None
         };
         let initial_fullscreen = params.initial_fullscreen;
+        let requested_size = params.bounds.size;
+        let is_resizable = params.is_resizable;
         let shell = ShellSurface::new(&globals, parent, params.window_min_size, params.decorations);
         if params.kind == WindowKind::Floating && !params.is_resizable {
             let size = params.bounds.size;
@@ -411,6 +417,21 @@ impl WaylandWindow {
                 .shell
                 .toplevel
                 .set_fullscreen(state.fullscreen_output.as_ref());
+        } else if is_resizable {
+            // xdg_toplevel 没有「请按这个尺寸开」的请求，客户端能说的只有在尺寸
+            // 上下界里夹：不表态时合成器按自己的占位尺寸（Hyprland 是整块可用区域）
+            // 给第一个 configure，请求的尺寸就丢了。这里在首次 commit 前把
+            // min=max 钉到请求尺寸，第一个 configure 到手后再放开。
+            let size = requested_size;
+            this.borrow_mut().shell.toplevel.set_min_size(
+                size.width.0.max(1.0) as i32,
+                size.height.0.max(1.0) as i32,
+            );
+            this.borrow_mut().shell.toplevel.set_max_size(
+                size.width.0.max(1.0) as i32,
+                size.height.0.max(1.0) as i32,
+            );
+            this.borrow_mut().size_pinned = true;
         }
         // The first configure must be for fullscreen, not a tiled placeholder.
         surface.commit();
@@ -514,6 +535,19 @@ impl WaylandWindowStatePtr {
                     if let Some(size) = configure.size {
                         self.resize(size);
                     }
+                }
+            }
+            {
+                // 尺寸已按请求落地，放开钉住的上界，窗口才能再被拉动。
+                let mut state = self.state.borrow_mut();
+                if state.size_pinned && !state.acknowledged_first_configure {
+                    state.size_pinned = false;
+                    let (w, h) = match state.min_size {
+                        Some(min) => (min.width.0.max(1.0) as i32, min.height.0.max(1.0) as i32),
+                        None => (0, 0),
+                    };
+                    state.shell.toplevel.set_min_size(w, h);
+                    state.shell.toplevel.set_max_size(0, 0);
                 }
             }
             let mut state = self.state.borrow_mut();
@@ -1108,6 +1142,22 @@ impl PlatformWindow for WaylandWindow {
                 .set_fullscreen(state.fullscreen_output.as_ref());
         } else if state.hyprland_maximize.unwrap_or(state.maximized) {
             shell.toplevel.set_maximized();
+        } else {
+            // 重新映射时合成器同样不知道想要的尺寸，得再钉一次；否则从托盘恢复回来
+            // 就掉回占位尺寸（首个 configure 到达后由 handle_xdg_surface_event 放开）。
+            let (w, h) = (
+                state.bounds.size.width.0.max(1.0) as i32,
+                state.bounds.size.height.0.max(1.0) as i32,
+            );
+            shell.toplevel.set_min_size(w, h);
+            shell.toplevel.set_max_size(w, h);
+            // window_bounds 只在 configure 里更新，隐藏期间没人动它，这时还停在
+            // 上次启动的尺寸上；不同步的话重映射后渲染就按旧尺寸来。
+            state.window_bounds = Bounds {
+                origin: Point::default(),
+                size: state.bounds.size,
+            };
+            state.size_pinned = true;
         }
         if let Some(d) = &shell.decoration {
             d.set_mode(state.decorations.to_xdg());

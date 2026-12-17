@@ -255,6 +255,18 @@ mod tests {
     }
 
     #[test]
+    fn bubble_tail_sprites_are_embedded() {
+        for name in ["oim/tail-left.svg", "oim/tail-right.svg"] {
+            assert!(
+                <crate::skin::Assets as gpui::AssetSource>::load(&crate::skin::Assets, name)
+                    .unwrap()
+                    .is_some(),
+                "{name} 应打进二进制"
+            );
+        }
+    }
+
+    #[test]
     fn delayed_note_is_a_suffix() {
         let s = "正文\n----\n(IPMsg Delayed Send: 08/22 15:02 )";
         assert_eq!(super::split_delayed(s), ("正文", Some("08/22 15:02")));
@@ -288,31 +300,22 @@ fn files(m: &Value) -> &[Value] {
     m["files"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 fn tail(out: bool, color: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |b, _, w, _| {
-            let mut p = PathBuilder::fill();
-            if out {
-                p.move_to(b.origin);
-                p.line_to(b.bottom_left());
-                p.line_to(point(b.right(), b.center().y))
-            } else {
-                p.move_to(b.top_right());
-                p.line_to(b.bottom_right());
-                p.line_to(point(b.left(), b.center().y))
-            }
-            p.close();
-            if let Ok(path) = p.build() {
-                w.paint_path(path, color)
-            }
-        },
-    )
-    .absolute()
-    .top(px(11.))
-    .w(px(6.))
-    .h(px(12.))
-    .when(out, |d| d.right(px(-5.)))
-    .when(!out, |d| d.left(px(-5.)))
+    // 用 atlas 里的 SVG 小三角，不用 PathBuilder::paint_path：场景里只要有一个 Path，
+    // blade 渲染器就会每帧开一张全窗口的（MSAA）中间纹理做光栅化再拷贝回来；没有 GPU
+    // 加速（llvmpipe/lavapipe）时，滚动每帧这一遍全屏填充就是 CPU 暴涨的主因。
+    svg()
+        .path(if out {
+            "oim/tail-right.svg"
+        } else {
+            "oim/tail-left.svg"
+        })
+        .absolute()
+        .top(px(11.))
+        .w(px(6.))
+        .h(px(12.))
+        .when(out, |d| d.right(px(-5.)))
+        .when(!out, |d| d.left(px(-5.)))
+        .text_color(color)
 }
 impl Chat {
     pub(super) fn clear_text_selection(&mut self, cx: &mut Context<Self>) -> bool {

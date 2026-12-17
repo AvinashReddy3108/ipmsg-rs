@@ -26,6 +26,7 @@ use wayland_protocols::{
     xdg::shell::client::xdg_toplevel::XdgToplevel,
 };
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::{
     AnyWindowHandle, Bounds, Decorations, Globals, GpuSpecs, Modifiers, Output, Pixels,
@@ -90,8 +91,9 @@ struct InProgressConfigure {
 // give each new mapping its own wl_surface, role and per-surface extensions.
 struct ShellSurface {
     surface: wl_surface::WlSurface,
-    xdg_surface: xdg_surface::XdgSurface,
-    toplevel: XdgToplevel,
+    xdg_surface: Option<xdg_surface::XdgSurface>,
+    toplevel: Option<XdgToplevel>,
+    layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     viewport: Option<wp_viewport::WpViewport>,
     fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
@@ -135,14 +137,66 @@ impl ShellSurface {
             .map(|m| m.get_viewport(&surface, qh, ()));
         Self {
             surface,
-            xdg_surface,
-            toplevel,
+            xdg_surface: Some(xdg_surface),
+            toplevel: Some(toplevel),
+            layer_surface: None,
             decoration,
             viewport,
             fractional_scale,
             blur: None,
             parent,
         }
+    }
+
+    // zwlr-layer-shell role: fullscreen overlay per output, above all windows and
+    // top/overlay layer surfaces (used by WindowKind::PopUp on Wayland).
+    fn new_layer(
+        globals: &Globals,
+        output: Option<&WlOutput>,
+        namespace: &str,
+    ) -> Option<Self> {
+        let layer_shell = globals.layer_shell.as_ref()?;
+        let qh = &globals.qh;
+        let surface = globals.compositor.create_surface(qh, ());
+        let layer_surface = layer_shell.get_layer_surface(
+            &surface,
+            output,
+            zwlr_layer_shell_v1::Layer::Overlay,
+            namespace.to_owned(),
+            qh,
+            surface.id(),
+        );
+        layer_surface.set_layer(zwlr_layer_shell_v1::Layer::Overlay);
+        layer_surface.set_anchor(
+            zwlr_layer_surface_v1::Anchor::Top
+                | zwlr_layer_surface_v1::Anchor::Bottom
+                | zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Right,
+        );
+        layer_surface.set_exclusive_zone(-1);
+        layer_surface.set_keyboard_interactivity(
+            zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+        );
+        layer_surface.set_size(0, 0);
+        let fractional_scale = globals
+            .fractional_scale_manager
+            .as_ref()
+            .map(|m| m.get_fractional_scale(&surface, qh, surface.id()));
+        let viewport = globals
+            .viewporter
+            .as_ref()
+            .map(|m| m.get_viewport(&surface, qh, ()));
+        Some(Self {
+            surface,
+            xdg_surface: None,
+            toplevel: None,
+            layer_surface: Some(layer_surface),
+            decoration: None,
+            viewport,
+            fractional_scale,
+            blur: None,
+            parent: None,
+        })
     }
 
     fn raw_window(&self) -> RawWindow {
@@ -173,8 +227,15 @@ impl Drop for ShellSurface {
         if let Some(f) = &self.fractional_scale {
             f.destroy();
         }
-        self.toplevel.destroy();
-        self.xdg_surface.destroy();
+        if let Some(toplevel) = &self.toplevel {
+            toplevel.destroy();
+        }
+        if let Some(xdg_surface) = &self.xdg_surface {
+            xdg_surface.destroy();
+        }
+        if let Some(layer) = &self.layer_surface {
+            layer.destroy();
+        }
         self.surface.destroy();
     }
 }
@@ -218,6 +279,7 @@ pub struct WaylandWindowState {
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
+    is_layer: bool,
 }
 
 #[derive(Clone)]
@@ -254,7 +316,10 @@ impl WaylandWindowState {
             .and_then(|bar| bar.title)
             .unwrap_or_default()
             .to_string();
-        shell.toplevel.set_title(title.clone());
+        if let Some(toplevel) = &shell.toplevel {
+            toplevel.set_title(title.clone());
+        }
+        let is_layer = shell.layer_surface.is_some();
         Ok(Self {
             shell,
             acknowledged_first_configure: false,
@@ -290,6 +355,7 @@ impl WaylandWindowState {
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
+            is_layer,
         })
     }
 
@@ -381,17 +447,36 @@ impl WaylandWindow {
         let initial_fullscreen = params.initial_fullscreen;
         let requested_size = params.bounds.size;
         let is_resizable = params.is_resizable;
-        let shell = ShellSurface::new(&globals, parent, params.window_min_size, params.decorations);
-        if params.kind == WindowKind::Floating && !params.is_resizable {
-            let size = params.bounds.size;
-            // Fixed-size transient windows float even when this app has no focused parent.
+        // PopUp on Wayland becomes a wlr-layer-shell overlay surface so it stays
+        // above ordinary windows and other layer surfaces. Falls back to xdg when
+        // the compositor has no layer shell.
+        let is_layer = params.kind == WindowKind::PopUp && globals.layer_shell.is_some();
+        let layer_output = if is_layer {
+            target_output.clone().and_then(|id| {
+                let connection = wayland_client::Connection::from_backend(
+                    globals.compositor.backend().upgrade()?,
+                );
+                WlOutput::from_id(&connection, id).ok()
+            })
+        } else {
+            None
+        };
+        let shell = if is_layer {
+            ShellSurface::new_layer(&globals, layer_output.as_ref(), "open-ipmsg-overlay")
+                .expect("layer shell is bound")
+        } else {
+            let shell =
+                ShellSurface::new(&globals, parent, params.window_min_size, params.decorations);
+            if params.kind == WindowKind::Floating && !params.is_resizable {
+                let size = params.bounds.size;
+                // Fixed-size transient windows float even when this app has no focused parent.
+                if let Some(toplevel) = &shell.toplevel {
+                    toplevel.set_min_size(size.width.0 as i32, size.height.0 as i32);
+                    toplevel.set_max_size(size.width.0 as i32, size.height.0 as i32);
+                }
+            }
             shell
-                .toplevel
-                .set_min_size(size.width.0 as i32, size.height.0 as i32);
-            shell
-                .toplevel
-                .set_max_size(size.width.0 as i32, size.height.0 as i32);
-        }
+        };
         let surface = shell.surface.clone();
 
         let this = Self(WaylandWindowStatePtr {
@@ -411,27 +496,29 @@ impl WaylandWindow {
             let connection = wayland_client::Connection::from_backend(surface.backend().upgrade()?);
             WlOutput::from_id(&connection, id).ok()
         });
-        if initial_fullscreen {
+        if !is_layer && initial_fullscreen {
             let state = this.borrow();
-            state
-                .shell
-                .toplevel
-                .set_fullscreen(state.fullscreen_output.as_ref());
-        } else if is_resizable {
+            if let Some(toplevel) = &state.shell.toplevel {
+                toplevel.set_fullscreen(state.fullscreen_output.as_ref());
+            }
+        } else if !is_layer && is_resizable {
             // xdg_toplevel 没有「请按这个尺寸开」的请求，客户端能说的只有在尺寸
             // 上下界里夹：不表态时合成器按自己的占位尺寸（Hyprland 是整块可用区域）
             // 给第一个 configure，请求的尺寸就丢了。这里在首次 commit 前把
             // min=max 钉到请求尺寸，第一个 configure 到手后再放开。
             let size = requested_size;
-            this.borrow_mut().shell.toplevel.set_min_size(
-                size.width.0.max(1.0) as i32,
-                size.height.0.max(1.0) as i32,
-            );
-            this.borrow_mut().shell.toplevel.set_max_size(
-                size.width.0.max(1.0) as i32,
-                size.height.0.max(1.0) as i32,
-            );
-            this.borrow_mut().size_pinned = true;
+            let mut state = this.borrow_mut();
+            if let Some(toplevel) = &state.shell.toplevel {
+                toplevel.set_min_size(
+                    size.width.0.max(1.0) as i32,
+                    size.height.0.max(1.0) as i32,
+                );
+                toplevel.set_max_size(
+                    size.width.0.max(1.0) as i32,
+                    size.height.0.max(1.0) as i32,
+                );
+            }
+            state.size_pinned = true;
         }
         // The first configure must be for fullscreen, not a tiled placeholder.
         surface.commit();
@@ -449,7 +536,7 @@ impl WaylandWindowStatePtr {
         self.state.borrow().shell.surface.clone()
     }
 
-    pub fn toplevel(&self) -> xdg_toplevel::XdgToplevel {
+    pub fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
         self.state.borrow().shell.toplevel.clone()
     }
 
@@ -488,7 +575,7 @@ impl WaylandWindowStatePtr {
 
     pub fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
         if let xdg_surface::Event::Configure { serial } = event {
-            if self.state.borrow().hidden {
+            if self.state.borrow().hidden || self.state.borrow().shell.xdg_surface.is_none() {
                 return;
             }
             {
@@ -546,12 +633,17 @@ impl WaylandWindowStatePtr {
                         Some(min) => (min.width.0.max(1.0) as i32, min.height.0.max(1.0) as i32),
                         None => (0, 0),
                     };
-                    state.shell.toplevel.set_min_size(w, h);
-                    state.shell.toplevel.set_max_size(0, 0);
+                    if let Some(toplevel) = &state.shell.toplevel {
+                        toplevel.set_min_size(w, h);
+                        toplevel.set_max_size(0, 0);
+                    }
                 }
             }
             let mut state = self.state.borrow_mut();
-            state.shell.xdg_surface.ack_configure(serial);
+            let Some(xdg_surface) = state.shell.xdg_surface.as_ref() else {
+                return;
+            };
+            xdg_surface.ack_configure(serial);
 
             let window_geometry = inset_by_tiling(
                 state.bounds.map_origin(|_| px(0.0)),
@@ -561,7 +653,7 @@ impl WaylandWindowStatePtr {
             .map(|v| v.0 as i32)
             .map_size(|v| if v <= 0 { 1 } else { v });
 
-            state.shell.xdg_surface.set_window_geometry(
+            xdg_surface.set_window_geometry(
                 window_geometry.origin.x,
                 window_geometry.origin.y,
                 window_geometry.size.width,
@@ -574,6 +666,46 @@ impl WaylandWindowStatePtr {
                 drop(state);
                 self.frame(true);
             }
+        }
+    }
+
+    pub fn handle_layer_surface_event(&self, event: zwlr_layer_surface_v1::Event) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                let mut state = self.state.borrow_mut();
+                let Some(layer_surface) = state.shell.layer_surface.as_ref() else {
+                    return;
+                };
+                layer_surface.ack_configure(serial);
+                state.fullscreen = true;
+                state.maximized = false;
+                state.tiling = Tiling::tiled();
+                let new_size = (width > 0 && height > 0)
+                    .then(|| size(px(width as f32), px(height as f32)));
+                if let Some(new_size) = new_size {
+                    state.window_bounds = Bounds {
+                        origin: Point::default(),
+                        size: new_size,
+                    };
+                }
+                let first = !state.acknowledged_first_configure;
+                state.acknowledged_first_configure = true;
+                drop(state);
+                if let Some(new_size) = new_size {
+                    self.resize(new_size);
+                }
+                if first {
+                    self.frame(true);
+                }
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                self.close();
+            }
+            _ => {}
         }
     }
 
@@ -984,12 +1116,14 @@ impl PlatformWindow for WaylandWindow {
         let state_ptr = self.0.clone();
         let dp_size = size.to_device_pixels(self.scale_factor());
 
-        state.shell.xdg_surface.set_window_geometry(
-            state.bounds.origin.x.0 as i32,
-            state.bounds.origin.y.0 as i32,
-            dp_size.width.0,
-            dp_size.height.0,
-        );
+        if let Some(xdg_surface) = &state.shell.xdg_surface {
+            xdg_surface.set_window_geometry(
+                state.bounds.origin.x.0 as i32,
+                state.bounds.origin.y.0 as i32,
+                dp_size.width.0,
+                dp_size.height.0,
+            );
+        }
 
         state
             .globals
@@ -1080,7 +1214,12 @@ impl PlatformWindow for WaylandWindow {
         // ponytail: xdg-shell before v6 cannot report suspension. Only stage captures from
         // a focused window on those compositors rather than risk attaching in the background.
         !state.hidden
-            && if state.shell.toplevel.version() >= 6 {
+            && if state
+                .shell
+                .toplevel
+                .as_ref()
+                .is_some_and(|t| t.version() >= 6)
+            {
                 !state.suspended
             } else {
                 state.active
@@ -1094,12 +1233,16 @@ impl PlatformWindow for WaylandWindow {
     fn set_title(&mut self, title: &str) {
         let mut state = self.borrow_mut();
         state.title = title.to_owned();
-        state.shell.toplevel.set_title(title.to_owned());
+        if let Some(toplevel) = &state.shell.toplevel {
+            toplevel.set_title(title.to_owned());
+        }
     }
 
     fn set_app_id(&mut self, app_id: &str) {
         let mut state = self.borrow_mut();
-        state.shell.toplevel.set_app_id(app_id.to_owned());
+        if let Some(toplevel) = &state.shell.toplevel {
+            toplevel.set_app_id(app_id.to_owned());
+        }
         state.app_id = Some(app_id.to_owned());
     }
 
@@ -1125,39 +1268,48 @@ impl PlatformWindow for WaylandWindow {
 
         // Hyprland 0.56 does not send an initial configure for a reused,
         // unmapped role. Start a fresh mapping; never present before its ack.
-        let shell = ShellSurface::new(
-            &state.globals,
-            state.shell.parent.clone(),
-            state.min_size,
-            state.decorations,
-        );
-        state.renderer.retarget(&shell.raw_window())?;
-        shell.toplevel.set_title(state.title.clone());
-        if let Some(id) = &state.app_id {
-            shell.toplevel.set_app_id(id.clone());
-        }
-        if state.fullscreen {
-            shell
-                .toplevel
-                .set_fullscreen(state.fullscreen_output.as_ref());
-        } else if state.hyprland_maximize.unwrap_or(state.maximized) {
-            shell.toplevel.set_maximized();
+        let shell = if state.is_layer {
+            ShellSurface::new_layer(
+                &state.globals,
+                state.fullscreen_output.as_ref(),
+                "open-ipmsg-overlay",
+            )
+            .ok_or_else(|| anyhow::anyhow!("layer shell unavailable"))?
         } else {
-            // 重新映射时合成器同样不知道想要的尺寸，得再钉一次；否则从托盘恢复回来
-            // 就掉回占位尺寸（首个 configure 到达后由 handle_xdg_surface_event 放开）。
-            let (w, h) = (
-                state.bounds.size.width.0.max(1.0) as i32,
-                state.bounds.size.height.0.max(1.0) as i32,
-            );
-            shell.toplevel.set_min_size(w, h);
-            shell.toplevel.set_max_size(w, h);
-            // window_bounds 只在 configure 里更新，隐藏期间没人动它，这时还停在
-            // 上次启动的尺寸上；不同步的话重映射后渲染就按旧尺寸来。
-            state.window_bounds = Bounds {
-                origin: Point::default(),
-                size: state.bounds.size,
-            };
-            state.size_pinned = true;
+            ShellSurface::new(
+                &state.globals,
+                state.shell.parent.clone(),
+                state.min_size,
+                state.decorations,
+            )
+        };
+        state.renderer.retarget(&shell.raw_window())?;
+        if let Some(toplevel) = &shell.toplevel {
+            toplevel.set_title(state.title.clone());
+            if let Some(id) = &state.app_id {
+                toplevel.set_app_id(id.clone());
+            }
+            if state.fullscreen {
+                toplevel.set_fullscreen(state.fullscreen_output.as_ref());
+            } else if state.hyprland_maximize.unwrap_or(state.maximized) {
+                toplevel.set_maximized();
+            } else {
+                // 重新映射时合成器同样不知道想要的尺寸，得再钉一次；否则从托盘恢复回来
+                // 就掉回占位尺寸（首个 configure 到达后由 handle_xdg_surface_event 放开）。
+                let (w, h) = (
+                    state.bounds.size.width.0.max(1.0) as i32,
+                    state.bounds.size.height.0.max(1.0) as i32,
+                );
+                toplevel.set_min_size(w, h);
+                toplevel.set_max_size(w, h);
+                // window_bounds 只在 configure 里更新，隐藏期间没人动它，这时还停在
+                // 上次启动的尺寸上；不同步的话重映射后渲染就按旧尺寸来。
+                state.window_bounds = Bounds {
+                    origin: Point::default(),
+                    size: state.bounds.size,
+                };
+                state.size_pinned = true;
+            }
         }
         if let Some(d) = &shell.decoration {
             d.set_mode(state.decorations.to_xdg());
@@ -1182,7 +1334,10 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn minimize(&self) {
-        self.borrow().shell.toplevel.set_minimized();
+        let state = self.borrow();
+        if let Some(toplevel) = &state.shell.toplevel {
+            toplevel.set_minimized();
+        }
     }
 
     fn zoom(&self) {
@@ -1191,22 +1346,23 @@ impl PlatformWindow for WaylandWindow {
         if let Some(requested) = &mut state.hyprland_maximize {
             *requested = maximize;
         }
-        if maximize {
-            state.shell.toplevel.set_maximized();
-        } else {
-            state.shell.toplevel.unset_maximized();
+        if let Some(toplevel) = &state.shell.toplevel {
+            if maximize {
+                toplevel.set_maximized();
+            } else {
+                toplevel.unset_maximized();
+            }
         }
     }
 
     fn toggle_fullscreen(&self) {
         let mut state = self.borrow_mut();
-        if !state.fullscreen {
-            state
-                .shell
-                .toplevel
-                .set_fullscreen(state.fullscreen_output.as_ref());
-        } else {
-            state.shell.toplevel.unset_fullscreen();
+        if let Some(toplevel) = &state.shell.toplevel {
+            if !state.fullscreen {
+                toplevel.set_fullscreen(state.fullscreen_output.as_ref());
+            } else {
+                toplevel.unset_fullscreen();
+            }
         }
     }
 
@@ -1274,8 +1430,11 @@ impl PlatformWindow for WaylandWindow {
 
     fn show_window_menu(&self, position: Point<Pixels>) {
         let state = self.borrow();
+        let Some(toplevel) = &state.shell.toplevel else {
+            return;
+        };
         let serial = state.client.get_serial(SerialKind::MousePress);
-        state.shell.toplevel.show_window_menu(
+        toplevel.show_window_menu(
             &state.globals.seat,
             serial,
             position.x.0 as i32,
@@ -1285,13 +1444,19 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_move(&self) {
         let state = self.borrow();
+        let Some(toplevel) = &state.shell.toplevel else {
+            return;
+        };
         let serial = state.client.get_serial(SerialKind::MousePress);
-        state.shell.toplevel._move(&state.globals.seat, serial);
+        toplevel._move(&state.globals.seat, serial);
     }
 
     fn start_window_resize(&self, edge: crate::ResizeEdge) {
         let state = self.borrow();
-        state.shell.toplevel.resize(
+        let Some(toplevel) = &state.shell.toplevel else {
+            return;
+        };
+        toplevel.resize(
             &state.globals.seat,
             state.client.get_serial(SerialKind::MousePress),
             edge.to_xdg(),

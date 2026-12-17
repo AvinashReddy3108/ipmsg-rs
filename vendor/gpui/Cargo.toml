@@ -76,6 +76,7 @@ wayland = [
     "wayland-cursor",
     "wayland-protocols",
     "wayland-protocols-plasma",
+    "wayland-protocols-wlr",
     "filedescriptor",
     "xkbcommon",
     "open",
@@ -370,6 +371,12 @@ optional = true
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.flume]
 version = "0.11"
 
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.icu_properties]
+version = "2.4"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.unicode-segmentation]
+version = "1"
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.font-kit]
 version = "0.14.1-zed"
 features = ["source-fontconfig-dlopen"]
@@ -415,6 +422,11 @@ optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.wayland-protocols-plasma]
 version = "0.2.0"
+features = ["client"]
+optional = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.wayland-protocols-wlr]
+version = "0.3"
 features = ["client"]
 optional = true
 

@@ -10,7 +10,12 @@ use cosmic_text::{
     FontSystem, ShapeBuffer, ShapeLine, SwashCache,
 };
 
+use icu_properties::{
+    props::{Emoji, EmojiPresentation},
+    CodePointSetData,
+};
 use itertools::Itertools;
+use unicode_segmentation::UnicodeSegmentation;
 use parking_lot::RwLock;
 use pathfinder_geometry::{
     rect::{RectF, RectI},
@@ -42,6 +47,7 @@ struct CosmicTextSystemState {
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
+    emoji_family: Option<String>,
 }
 
 struct LoadedFont {
@@ -54,6 +60,7 @@ impl CosmicTextSystem {
     pub(crate) fn new() -> Self {
         // todo(linux) make font loading non-blocking
         let mut font_system = FontSystem::new();
+        let emoji_family = find_emoji_family(&font_system);
 
         Self(RwLock::new(CosmicTextSystemState {
             font_system,
@@ -61,6 +68,7 @@ impl CosmicTextSystem {
             scratch: ShapeBuffer::default(),
             loaded_fonts: Vec::new(),
             font_ids_by_family_cache: HashMap::default(),
+            emoji_family,
         }))
     }
 }
@@ -202,6 +210,9 @@ impl CosmicTextSystemState {
                     db.load_font_data(bytes);
                 }
             }
+        }
+        if self.emoji_family.is_none() {
+            self.emoji_family = find_emoji_family(&self.font_system);
         }
         Ok(())
     }
@@ -377,21 +388,42 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
+        // 彩色 emoji 字体可能缺字；若主字体（如 Noto Sans CJK）自带同码位的单色字形，
+        // cosmic-text 不会因为 VS16 回退到彩色字体，所以按字素簇强制指定 emoji 字体。
+        let emoji_family = self.emoji_family.clone();
+        let emoji = CodePointSetData::new::<Emoji>();
+        let presentation = CodePointSetData::new::<EmojiPresentation>();
         let mut offs = 0;
         for run in font_runs {
             let loaded_font = self.loaded_font(run.font_id);
             let font = self.font_system.db().face(loaded_font.font.id()).unwrap();
-
-            attrs_list.add_span(
-                offs..(offs + run.len),
-                &Attrs::new()
-                    .metadata(run.font_id.0)
-                    .family(Family::Name(&font.families.first().unwrap().0))
-                    .stretch(font.stretch)
-                    .style(font.style)
-                    .weight(font.weight)
-                    .font_features(loaded_font.features.clone()),
-            );
+            let attrs = Attrs::new()
+                .metadata(run.font_id.0)
+                .family(Family::Name(&font.families.first().unwrap().0))
+                .stretch(font.stretch)
+                .style(font.style)
+                .weight(font.weight)
+                .font_features(loaded_font.features.clone());
+            attrs_list.add_span(offs..(offs + run.len), &attrs);
+            if let Some(emoji_family) = emoji_family.as_deref() {
+                let run_text = &text[offs..(offs + run.len)];
+                for (start, cluster) in run_text.grapheme_indices(true) {
+                    let Some(base) = cluster.chars().next() else {
+                        continue;
+                    };
+                    let colored = !cluster.contains('\u{fe0e}')
+                        && (presentation.contains(base)
+                            || (emoji.contains(base)
+                                && (cluster.contains('\u{fe0f}')
+                                    || cluster.ends_with('\u{20e3}'))));
+                    if colored {
+                        attrs_list.add_span(
+                            offs + start..offs + start + cluster.len(),
+                            &attrs.clone().family(Family::Name(emoji_family)),
+                        );
+                    }
+                }
+            }
             offs += run.len;
         }
 
@@ -581,4 +613,12 @@ fn face_info_into_properties(
 fn check_is_known_emoji_font(postscript_name: &str) -> bool {
     // TODO: Include other common emoji fonts
     postscript_name == "NotoColorEmoji"
+}
+
+fn find_emoji_family(font_system: &FontSystem) -> Option<String> {
+    font_system
+        .db()
+        .faces()
+        .find(|face| check_is_known_emoji_font(&face.post_script_name))
+        .and_then(|face| face.families.first().map(|family| family.0.clone()))
 }

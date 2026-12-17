@@ -111,7 +111,8 @@ pub fn start(owner: WeakEntity<Chat>, key: String, rt: Handle, w: &mut Window, c
                             window_bounds,
                             display_id,
                             kind: if wayland {
-                                WindowKind::Floating
+                                // Wayland 下映射为 wlr-layer-shell overlay 层，盖住普通窗口与其他层。
+                                WindowKind::PopUp
                             } else {
                                 WindowKind::Normal
                             },

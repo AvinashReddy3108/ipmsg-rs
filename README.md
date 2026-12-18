@@ -32,4 +32,4 @@ cargo build --release --locked
 
 The executable is `target/release/open-ipmsg` (`.exe` on Windows). See [Releases](https://github.com/xspeed1989/open_ipmsg/releases) for installers. Release jobs use cargo-packager; run `./scripts/build-arch.sh` after a release build to make an Arch package locally.
 
-No license has been chosen. Contact the maintainers before distributing or modifying the project.
+Licensed under the [MIT License](LICENSE).

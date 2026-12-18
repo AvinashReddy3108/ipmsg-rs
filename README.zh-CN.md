@@ -39,4 +39,4 @@ cargo build --release --locked --target x86_64-pc-windows-gnu
 
 原生构建的可执行文件：`target/release/open-ipmsg`（Windows 为 `.exe`）。安装包见 [Releases](https://github.com/xspeed1989/open_ipmsg/releases)。发布流程使用 cargo-packager 生成安装包；Arch 包可用 `./scripts/build-arch.sh` 本地生成。
 
-项目尚未选择许可证；如需分发或修改，请联系维护者。
+本项目采用 [MIT 许可证](LICENSE)。

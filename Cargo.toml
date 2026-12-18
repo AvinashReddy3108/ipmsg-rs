@@ -3,6 +3,7 @@ name = "open-ipmsg-native"
 version = "0.1.42"
 edition = "2021"
 publish = false
+license = "MIT"
 authors = ["Open IPMsg contributors"]
 description = "Native LAN messenger for the IP Messenger protocol"
 
